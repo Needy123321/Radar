@@ -141,6 +141,18 @@ class RadarController extends AbstractController
                     'mil'  => true,
                 ],
                 [
+                    'name' => 'adsb.lol',
+                    'base' => 'adsb.lol',
+                    'url'  => sprintf('https://api.adsb.lol/v2/point/%.2f/%.2f/250', $centerLat, $centerLon),
+                    'mil'  => false,
+                ],
+                [
+                    'name' => 'adsb.lol-mil',
+                    'base' => 'adsb.lol-mil',
+                    'url'  => 'https://api.adsb.lol/v2/mil',
+                    'mil'  => true,
+                ],
+                [
                     'name'    => 'fr24-balkans',
                     'base'    => 'fr24-balkans',
                     'url'     => $this->buildFr24Url($centerLat, $centerLon),
