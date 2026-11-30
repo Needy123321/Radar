@@ -25,6 +25,7 @@ class RadarController extends AbstractController
     {
         return (float)$a * (float)$b;
     }
+
     private function projectPosition(float $lat, float $lon, float $trackDeg, int $speedKmh, float $seconds): array
     {
         if ($seconds <= 0.2 || $speedKmh < 40) {
@@ -152,6 +153,34 @@ class RadarController extends AbstractController
                     'url'     => $this->buildFr24Url($bsLat, $bsLon),
                     'mil'     => false,
                     'headers' => $fr24Headers,
+                ],
+                [
+                    'name'      => 'airnav',
+                    'base'      => 'airnav',
+                    'url'       => 'https://live.airnavradar.com/Flights/GetFlights',
+                    'mil'       => false,
+                    'post_body' => $this->buildAirNavRequest(46.80, 40.50, 21.50, 41.80),
+                    'headers'   => [
+                        'Content-Type: application/grpc-web+proto',
+                        'X-Grpc-Web: 1',
+                        'Accept: */*',
+                        'Origin: https://www.airnavradar.com',
+                        'Referer: https://www.airnavradar.com/',
+                        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                    ],
+                ],
+                [
+                    'name'    => 'planefinder',
+                    'base'    => 'planefinder',
+                    'url'     => 'https://data-live-cloud.planefinder.net/api/v5/aircraft/live/all/' . $now,
+                    'mil'     => false,
+                    'timeout' => 7,
+                    'headers' => [
+                        'Accept: */*',
+                        'Origin: https://planefinder.net',
+                        'Referer: https://planefinder.net/',
+                        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
+                    ],
                 ],
             ];
 
@@ -318,6 +347,46 @@ class RadarController extends AbstractController
                     continue;
                 }
 
+                if ($name === 'airnav') {
+                    $before = count($planesMap);
+                    $rawCount = $this->parseAirNavGrpcResponse($res['body'], $planesMap, $centerLat, $centerLon);
+                    $added = (int)$this->sub(count($planesMap), $before);
+
+                    error_log(sprintf(
+                        '[RADAR PROVIDER] %s HTTP=%d RAW=%d NEW=%d TIME=%dms',
+                        $name,
+                        $httpCode,
+                        $rawCount,
+                        $added,
+                        (int)($res['time_ms'] ?? 0)
+                    ));
+
+                    if ($added > 0) {
+                        $providerNamesWithData[] = $name;
+                    }
+                    continue;
+                }
+
+                if ($name === 'planefinder') {
+                    $before = count($planesMap);
+                    $rawCount = $this->parsePlaneFinderProtobuf($res['body'], $planesMap, $centerLat, $centerLon);
+                    $added = (int)$this->sub(count($planesMap), $before);
+
+                    error_log(sprintf(
+                        '[RADAR PROVIDER] %s HTTP=%d RAW=%d NEW=%d TIME=%dms',
+                        $name,
+                        $httpCode,
+                        $rawCount,
+                        $added,
+                        (int)($res['time_ms'] ?? 0)
+                    ));
+
+                    if ($added > 0) {
+                        $providerNamesWithData[] = $name;
+                    }
+                    continue;
+                }
+
                 $data = json_decode($res['body'], true);
                 if (!is_array($data)) {
                     error_log(sprintf('[RADAR PROVIDER] %s HTTP=200 ERROR=INVALID_JSON', $name));
@@ -382,6 +451,8 @@ class RadarController extends AbstractController
             $bufferedSources = [
                 'cf-worker-mil',
                 'cf-worker-civil',
+                'airnav',
+                'planefinder',
                 'adsb.fi',
                 'adsb.fi-blacksea',
                 'adsb.fi-mil',
@@ -1083,7 +1154,7 @@ class RadarController extends AbstractController
         $fallbackBrief = "1. ИДЕНТИФИКАЦИЯ И МИСИЯ: Борд {$osintReg} ({$osintCountry}), машина {$osintFullType}, оператор: {$operator} ({$milStatusText}). Позивна: {$csDisplay}.\n"
             . "2. НАКЪДЕ ОТИВА, АЕРОДИНАМИКА И АВТОПИЛОТ: Маршрут: {$osintRoute}. {$vectorSummary}. Реална височина над релефа AGL: {$aglMeters} м (барометрична {$altM} м), пътна скорост {$speedKmh} км/ч, курс {$trackDeg}° ({$compassDir}). {$windInfo}. {$telemetryNote}.\n"
             . "3. РАДИОЛОКАЦИОНЕН И SQUAWK СТАТУС: Транспондер {$squawk} ({$squawkNote}). {$horizonStatus}. Следа: {$maneuverProfile}.\n"
-            . "4. ОПЕРАТИВНА ОЦЕНКА НА ДЕЖУРНИЯ: [Локален OSINT резерв - AI лимитът е временно достигнат (HTTP {$lastCode})] Целта се следи в реално време по данни от 5-те сензора.";
+            . "4. ОПЕРАТИВНА ОЦЕНКА НА ДЕЖУРНИЯ: [Локален OSINT резерв - AI лимитът е временно достигнат (HTTP {$lastCode})] Целта се следи в реално време по данни от сензорите.";
 
         return new JsonResponse(['brief' => $fallbackBrief]);
     }
@@ -1156,7 +1227,7 @@ class RadarController extends AbstractController
             foreach ($providers as $provider) {
                 $results[$provider['name']] = $this->providerIsCoolingDown($provider['base'] ?? $provider['name'])
                     ? ['code' => 0, 'body' => '', 'error' => 'Cooldown', 'time_ms' => 0]
-                    : $this->curlFetch($provider['url'], false, $provider['headers'] ?? []);
+                    : $this->curlFetch($provider['url'], false, $provider['headers'] ?? [], $provider['post_body'] ?? null, (int)($provider['timeout'] ?? 4));
             }
             return $results;
         }
@@ -1187,7 +1258,7 @@ class RadarController extends AbstractController
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_FOLLOWLOCATION => true,
                 CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
-                CURLOPT_TIMEOUT        => 5,
+                CURLOPT_TIMEOUT        => (int)($provider['timeout'] ?? 4),
                 CURLOPT_CONNECTTIMEOUT => 3,
                 CURLOPT_SSL_VERIFYPEER => true,
                 CURLOPT_SSL_VERIFYHOST => 2,
@@ -1195,6 +1266,10 @@ class RadarController extends AbstractController
                 CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
                 CURLOPT_HTTPHEADER     => $customHeaders,
             ]);
+            if (isset($provider['post_body'])) {
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $provider['post_body']);
+            }
             $handles[$name] = [
                 'handle' => $ch,
                 'start' => microtime(true),
@@ -1233,7 +1308,7 @@ class RadarController extends AbstractController
         return $results;
     }
 
-    private function curlFetch(string $url, bool $isFr24 = false, array $customHeaders = []): array
+    private function curlFetch(string $url, bool $isFr24 = false, array $customHeaders = [], ?string $postBody = null, int $timeout = 3): array
     {
         if (!function_exists('curl_init')) {
             return ['code' => 0, 'body' => '', 'error' => 'No cURL', 'time_ms' => 0];
@@ -1253,7 +1328,7 @@ class RadarController extends AbstractController
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_TIMEOUT => 3,
+            CURLOPT_TIMEOUT => $timeout,
             CURLOPT_CONNECTTIMEOUT => 3,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
@@ -1261,6 +1336,10 @@ class RadarController extends AbstractController
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_HTTPHEADER => $headers,
         ]);
+        if ($postBody !== null) {
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $postBody);
+        }
 
         $start = microtime(true);
         $body = curl_exec($ch);
@@ -1327,6 +1406,244 @@ class RadarController extends AbstractController
     {
         $file = sys_get_temp_dir() . '/radar_provider_' . md5($provider) . '.cooldown';
         @file_put_contents($file, (string)time(), LOCK_EX);
+    }
+
+    private function parsePlaneFinderProtobuf(string $rawBody, array &$planesMap, float $centerLat, float $centerLon): int
+    {
+        $readVarint = static function (string $buf, int &$pos, int $max): int {
+            $res = 0;
+            $shift = 0;
+            while ($pos < $max) {
+                $b = ord($buf[$pos++]);
+                $res |= ($b & 0x7F) << $shift;
+                if (($b & 0x80) === 0) {
+                    break;
+                }
+                $shift += 7;
+                if ($shift > 63) {
+                    break;
+                }
+            }
+            return $res;
+        };
+
+        $pos = 0;
+        $end = strlen($rawBody);
+        $payload = null;
+
+        while ($pos < $end) {
+            $tag = $readVarint($rawBody, $pos, $end);
+            $field = $tag >> 3;
+            $wire = $tag & 0x07;
+
+            if ($wire === 2) {
+                $len = $readVarint($rawBody, $pos, $end);
+                if ($pos + $len > $end) {
+                    break;
+                }
+                if ($field === 2) {
+                    $payload = substr($rawBody, $pos, $len);
+                    break;
+                }
+                $pos += $len;
+            } elseif ($wire === 0) {
+                $readVarint($rawBody, $pos, $end);
+            } elseif ($wire === 1) {
+                $pos += 8;
+            } elseif ($wire === 5) {
+                $pos += 4;
+            } else {
+                break;
+            }
+        }
+
+        if (!is_string($payload) || $payload === '') {
+            return 0;
+        }
+
+        $strCols = [];
+        $packedCols = [];
+        $pIn = 0;
+        $lenIn = strlen($payload);
+
+        while ($pIn < $lenIn) {
+            $tag = $readVarint($payload, $pIn, $lenIn);
+            $field = $tag >> 3;
+            $wire = $tag & 0x07;
+
+            if ($wire === 2) {
+                $len = $readVarint($payload, $pIn, $lenIn);
+                if ($pIn + $len > $lenIn) {
+                    break;
+                }
+                $sub = substr($payload, $pIn, $len);
+                $pIn += $len;
+
+                if ($field >= 1 && $field <= 5) {
+                    $strCols[$field][] = trim($sub);
+                } elseif (in_array($field, [10, 11, 12, 15, 16], true)) {
+                    $vals = [];
+                    $sPos = 0;
+                    $sLen = strlen($sub);
+                    while ($sPos < $sLen) {
+                        $vals[] = $readVarint($sub, $sPos, $sLen);
+                    }
+                    $packedCols[$field] = $vals;
+                }
+            } elseif ($wire === 0) {
+                $readVarint($payload, $pIn, $lenIn);
+            } elseif ($wire === 1) {
+                $pIn += 8;
+            } elseif ($wire === 5) {
+                $pIn += 4;
+            } else {
+                break;
+            }
+        }
+
+        $hexList = $strCols[1] ?? [];
+        $count = count($hexList);
+        if ($count === 0) {
+            return 0;
+        }
+
+        $col10 = $packedCols[10] ?? [];
+        $col11 = $packedCols[11] ?? [];
+        $col12 = $packedCols[12] ?? [];
+        $col15 = $packedCols[15] ?? [];
+        $col16 = $packedCols[16] ?? [];
+
+        $decodeCoordCandidates = static function (int $raw): array {
+            if ($raw === 0) {
+                return [];
+            }
+            $zz = ($raw >> 1) ^ -($raw & 1);
+            $cands = [
+                $raw / 1000000.0,
+                $zz / 1000000.0,
+                $raw / 10000000.0,
+                $zz / 10000000.0,
+            ];
+            $out = [];
+            foreach ($cands as $v) {
+                if (is_finite($v) && abs($v) <= 180.0 && abs($v) > 0.001) {
+                    $out[] = (float)$v;
+                }
+            }
+            return $out;
+        };
+
+        $parsedCount = 0;
+
+        for ($i = 0; $i < $count; $i++) {
+            $hex = strtolower(trim((string)($hexList[$i] ?? '')));
+            if ($hex === '' || strlen($hex) !== 6 || !ctype_xdigit($hex)) {
+                continue;
+            }
+
+            $v10 = (int)($col10[$i] ?? 0);
+            $v11 = (int)($col11[$i] ?? 0);
+            if ($v10 === 0 && $v11 === 0) {
+                continue;
+            }
+
+            $lat = null;
+            $lon = null;
+
+            foreach ($decodeCoordCandidates($v10) as $candLat) {
+                foreach ($decodeCoordCandidates($v11) as $candLon) {
+                    if (abs($candLat) <= 90.0 && abs($this->sub($candLat, $centerLat)) <= 6.5) {
+                        $lonDiff = $this->sub($candLon, $centerLon);
+                        if ($lonDiff >= -7.5 && $lonDiff <= 16.5) {
+                            $lat = $candLat;
+                            $lon = $candLon;
+                            break 2;
+                        }
+                    }
+                }
+            }
+
+            if ($lat === null || $lon === null) {
+                foreach ($decodeCoordCandidates($v11) as $candLat) {
+                    foreach ($decodeCoordCandidates($v10) as $candLon) {
+                        if (abs($candLat) <= 90.0 && abs($this->sub($candLat, $centerLat)) <= 6.5) {
+                            $lonDiff = $this->sub($candLon, $centerLon);
+                            if ($lonDiff >= -7.5 && $lonDiff <= 16.5) {
+                                $lat = $candLat;
+                                $lon = $candLon;
+                                break 2;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ($lat === null || $lon === null) {
+                continue;
+            }
+
+            $parsedCount++;
+
+            $rawCallsign = trim((string)($strCols[2][$i] ?? ''));
+            $reg = trim((string)($strCols[3][$i] ?? ''));
+            $aircraftType = trim((string)($strCols[5][$i] ?? ''));
+
+            $altRaw = (int)($col12[$i] ?? 0);
+            $altFeet = $altRaw > 0 ? ($altRaw * 1000.0) : 0.0;
+            $altitudeMeters = max(0, (int)round($this->mul($altFeet, 0.3048)));
+
+            $speedKnots = (float)($col15[$i] ?? 0);
+            $speedKmh = (int)round($this->mul($speedKnots, 1.852));
+
+            $trackRaw = (float)($col16[$i] ?? 0);
+            $track = $trackRaw > 360.0 ? fmod($trackRaw / 10.0, 360.0) : fmod($trackRaw, 360.0);
+
+            $isMil = $this->isKnownMilitary($hex, $rawCallsign, '----', $aircraftType, '', '', $reg);
+
+            if (!$isMil && $altitudeMeters <= 0 && $speedKmh < 30) {
+                continue;
+            }
+
+            $displayCallsign = $rawCallsign !== '' ? $rawCallsign : ($reg !== '' ? $reg : strtoupper($hex));
+            if ($isMil && !str_contains($displayCallsign, '[ВОЕНЕН]')) {
+                $displayCallsign .= ' [ВОЕНЕН]';
+            }
+
+            $existing = $planesMap[$hex] ?? null;
+            if (is_array($existing)) {
+                $existingIsModeS = str_contains((string)($existing['callsign'] ?? ''), '[MODE-S]');
+                if (!$existingIsModeS && (($existing['speed'] ?? 0) > 0 || $speedKmh === 0)) {
+                    if ($isMil && empty($existing['isMilitary'])) {
+                        $existing['isMilitary'] = true;
+                        if (!str_contains($existing['callsign'], '[ВОЕНЕН]')) {
+                            $existing['callsign'] .= ' [ВОЕНЕН]';
+                        }
+                        $planesMap[$hex] = $existing;
+                    }
+                    continue;
+                }
+            }
+
+            $planesMap[$hex] = [
+                'id'         => $hex,
+                'callsign'   => $displayCallsign,
+                'lat'        => round($lat, 5),
+                'lon'        => round($lon, 5),
+                'track'      => $track,
+                'altitude'   => $altitudeMeters,
+                'speed'      => $speedKmh,
+                'squawk'     => $existing['squawk'] ?? '----',
+                'type'       => $aircraftType !== '' ? $aircraftType : ($existing['type'] ?? 'Няма данни'),
+                'operator'   => $existing['operator'] ?? ($isMil ? 'Военновъздушни сили (ВВС)' : 'Граждански полет'),
+                'age'        => 1.0,
+                'isMilitary' => $isMil,
+                '_rawLat'    => round($lat, 4),
+                '_rawLon'    => round($lon, 4),
+                '_source'    => 'planefinder',
+            ];
+        }
+
+        return $parsedCount;
     }
 
     private function parseAdsbV2List(
@@ -2434,5 +2751,274 @@ class RadarController extends AbstractController
         @file_put_contents($cacheFile, json_encode($alerts, JSON_UNESCAPED_UNICODE), LOCK_EX);
 
         return $alerts;
+    }
+
+    private function buildAirNavRequest(float $north, float $south, float $west, float $east): string
+    {
+        $varint = static function (int $v): string {
+            $out = '';
+            while ($v >= 0x80) {
+                $out .= chr(($v & 0x7F) | 0x80);
+                $v >>= 7;
+            }
+            return $out . chr($v);
+        };
+
+        $pbStr = static fn(int $field, string $val): string =>
+            $varint(($field << 3) | 2) . $varint(strlen($val)) . $val;
+
+        $pbKv = static fn(string $k, string $v): string =>
+        $pbStr(2, $pbStr(1, $k) . $pbStr(2, $v));
+
+        $proto = '';
+        foreach (['adsb', 'adsbsat', 'asdi', 'ocea', 'mlat', 'sate', 'uat', 'hfdl', 'esti', 'asdex', 'flarm', 'aust'] as $src) {
+            $proto .= $pbStr(1, $src);
+        }
+
+        $bounds = sprintf('%.3f,%.3f,%.3f,%.3f', $north, $east, $south, $west);
+        $params = [
+            'zoom'         => '7',
+            'bounds'       => $bounds,
+            'designator'   => 'iata',
+            'tz'           => 'local',
+            'os'           => 'web',
+            'class'        => '?,A,B,C,G,H,M',
+            'durationFrom' => '0',
+            'durationTo'   => '14',
+            'distanceFrom' => '0',
+            'distanceTo'   => '16000',
+            'projType'     => 'globe',
+        ];
+        foreach ($params as $k => $v) {
+            $proto .= $pbKv($k, $v);
+        }
+
+        foreach (['vehicles', 'ground', 'onair'] as $flag) {
+            $proto .= $pbStr(3, $flag);
+        }
+
+        return pack('CN', 0, strlen($proto)) . $proto;
+    }
+
+    private function parseAirNavGrpcResponse(string $rawBody, array &$planesMap, float $centerLat, float $centerLon): int
+    {
+        $now = time();
+        $totalLen = strlen($rawBody);
+        $offset = 0;
+        $rawCount = 0;
+
+        $readVarint = static function (string $buf, int &$pos, int $max): int {
+            $res = 0;
+            $shift = 0;
+            while ($pos < $max) {
+                $b = ord($buf[$pos++]);
+                $res |= ($b & 0x7F) << $shift;
+                if (($b & 0x80) === 0) {
+                    break;
+                }
+                $shift += 7;
+                if ($shift > 63) {
+                    break;
+                }
+            }
+            return $res;
+        };
+
+        while ($offset + 5 <= $totalLen) {
+            $frameType = ord($rawBody[$offset]);
+            $frameLen = unpack('N', substr($rawBody, $offset + 1, 4))[1] ?? 0;
+            $offset += 5;
+
+            if ($frameLen <= 0 || $offset + $frameLen > $totalLen) {
+                break;
+            }
+
+            if ($frameType === 0) {
+                $pos = $offset;
+                $end = $offset + $frameLen;
+
+                while ($pos < $end) {
+                    $tag = $readVarint($rawBody, $pos, $end);
+                    $field = $tag >> 3;
+                    $wire = $tag & 0x07;
+
+                    if ($wire === 2) {
+                        $len = $readVarint($rawBody, $pos, $end);
+                        if ($pos + $len > $end) {
+                            break;
+                        }
+                        if ($field === 1) {
+                            $rawCount++;
+                            $this->decodeAirNavFlight(
+                                substr($rawBody, $pos, $len),
+                                $planesMap,
+                                $centerLat,
+                                $centerLon,
+                                $now,
+                                $readVarint
+                            );
+                        }
+                        $pos += $len;
+                    } elseif ($wire === 0) {
+                        $readVarint($rawBody, $pos, $end);
+                    } elseif ($wire === 1) {
+                        $pos += 8;
+                    } elseif ($wire === 5) {
+                        $pos += 4;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            $offset += $frameLen;
+        }
+
+        return $rawCount;
+    }
+
+    private function decodeAirNavFlight(
+        string   $msg,
+        array    &$planesMap,
+        float    $centerLat,
+        float    $centerLon,
+        int      $now,
+        callable $readVarint
+    ): void {
+        $pos = 0;
+        $end = strlen($msg);
+
+        $rawCallsign = '';
+        $lat = null;
+        $lon = null;
+        $ts = 0;
+        $altFeet = 0;
+        $aircraftType = '';
+        $speedKnots = 0;
+        $track = 0.0;
+        $feedSource = '';
+        $reg = '';
+        $hex = '';
+        $airline = '';
+
+        while ($pos < $end) {
+            $tag = $readVarint($msg, $pos, $end);
+            $field = $tag >> 3;
+            $wire = $tag & 0x07;
+
+            if ($wire === 0) {
+                $val = $readVarint($msg, $pos, $end);
+                if ($field === 5) {
+                    $ts = $val;
+                } elseif ($field === 6) {
+                    $altFeet = $val;
+                } elseif ($field === 8) {
+                    $speedKnots = $val;
+                } elseif ($field === 9) {
+                    $track = (float)$val;
+                }
+            } elseif ($wire === 5) {
+                if ($pos + 4 > $end) {
+                    break;
+                }
+                $fVal = unpack('g', substr($msg, $pos, 4))[1] ?? null;
+                $pos += 4;
+                if ($field === 3) {
+                    $lat = (float)$fVal;
+                } elseif ($field === 4) {
+                    $lon = (float)$fVal;
+                }
+            } elseif ($wire === 2) {
+                $len = $readVarint($msg, $pos, $end);
+                if ($pos + $len > $end) {
+                    break;
+                }
+                $str = substr($msg, $pos, $len);
+                $pos += $len;
+                match ($field) {
+                    2  => $rawCallsign = trim($str),
+                    7  => $aircraftType = trim($str),
+                    11 => $feedSource = strtoupper(trim($str)),
+                    12 => $reg = trim($str),
+                    13 => $hex = strtolower(trim($str)),
+                    16 => $airline = trim($str),
+                    default => null,
+                };
+            } elseif ($wire === 1) {
+                $pos += 8;
+            } else {
+                break;
+            }
+        }
+
+        if ($hex === '' || $lat === null || $lon === null || !is_finite($lat) || !is_finite($lon)) {
+            return;
+        }
+
+        $lonDiff = $this->sub($lon, $centerLon);
+        if (abs($this->sub($lat, $centerLat)) > 6.5 || $lonDiff < -7.5 || $lonDiff > 16.5) {
+            return;
+        }
+
+        $isMil = $this->isKnownMilitary($hex, $rawCallsign, '----', $aircraftType, $airline, '', $reg);
+        $age = $ts > 0 ? max(0.0, $this->sub($now, $ts)) : 2.0;
+        if ($age > ($isMil ? 180.0 : self::MAX_POS_AGE_SEC)) {
+            return;
+        }
+
+        $altitudeMeters = max(0, (int)round($this->mul($altFeet, 0.3048)));
+        $speedKmh = (int)round($this->mul($speedKnots, 1.852));
+
+        if (!$isMil && $altitudeMeters <= 0 && $speedKmh < 30) {
+            return;
+        }
+
+        $rawLat = round($lat, 4);
+        $rawLon = round($lon, 4);
+
+        if ($age > 0.5 && $age <= 20.0 && $speedKmh > 40) {
+            [$lat, $lon] = $this->projectPosition($lat, $lon, $track, $speedKmh, $age);
+        }
+
+        $existing = $planesMap[$hex] ?? null;
+        if (is_array($existing)) {
+            $existingIsModeS = str_contains((string)($existing['callsign'] ?? ''), '[MODE-S]');
+            if (!$existingIsModeS && ($existing['age'] ?? 999.0) <= $age) {
+                if ($isMil && empty($existing['isMilitary'])) {
+                    $existing['isMilitary'] = true;
+                    if (!str_contains($existing['callsign'], '[ВОЕНЕН]')) {
+                        $existing['callsign'] .= ' [ВОЕНЕН]';
+                    }
+                    $planesMap[$hex] = $existing;
+                }
+                return;
+            }
+        }
+
+        $displayCallsign = $rawCallsign !== '' ? $rawCallsign : ($reg !== '' ? $reg : strtoupper($hex));
+        if ($feedSource === 'MLAT' && !str_contains($displayCallsign, '[MLAT]')) {
+            $displayCallsign .= ' [MLAT]';
+        }
+        if ($isMil && !str_contains($displayCallsign, '[ВОЕНЕН]')) {
+            $displayCallsign .= ' [ВОЕНЕН]';
+        }
+
+        $planesMap[$hex] = [
+            'id'         => $hex,
+            'callsign'   => $displayCallsign,
+            'lat'        => round($lat, 5),
+            'lon'        => round($lon, 5),
+            'track'      => $track,
+            'altitude'   => $altitudeMeters,
+            'speed'      => $speedKmh,
+            'squawk'     => $existing['squawk'] ?? '----',
+            'type'       => $aircraftType !== '' ? $aircraftType : ($existing['type'] ?? 'Няма данни'),
+            'operator'   => $airline !== '' ? $airline : ($existing['operator'] ?? ($isMil ? 'Военновъздушни сили (ВВС)' : 'Граждански полет')),
+            'age'        => round($age, 1),
+            'isMilitary' => $isMil,
+            '_rawLat'    => $rawLat,
+            '_rawLon'    => $rawLon,
+            '_source'    => 'airnav',
+        ];
     }
 }
