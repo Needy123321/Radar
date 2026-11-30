@@ -2049,12 +2049,11 @@ class RadarController extends AbstractController
         $milTypes = [
             'F16', 'C27J', 'C130', 'C30J', 'PC9', 'PC7', 'L39', 'MIG29',
             'SU25', 'UH60', 'CH47', 'MI8', 'MI17', 'MI24', 'AS32', 'AS532',
-            'KC135', 'K35R', 'A332', 'E3TF', 'E3CF', 'E737', 'C17', 'A400',
+            'KC135', 'K35R', 'E3TF', 'E3CF', 'E737', 'C17', 'A400',
             'P8', 'POSEIDON', 'RQ4', 'MQ9', 'B52', 'R135', 'RC135', 'EP3',
-            'F15', 'F18', 'F35', 'TYPH', 'EUFI', 'RAFL', 'PILATUS',
-            'TB2', 'ANKA', 'AKINCI', 'GLEX', 'E6', 'U2', 'V22',
+            'F15', 'F18', 'F35', 'TYPH', 'EUFI', 'RAFL',
+            'TB2', 'ANKA', 'AKINCI', 'E6', 'U2', 'V22',
         ];
-
         foreach ($milTypes as $milType) {
             if (($type !== '' && str_contains($type, $milType)) ||
                 ($desc !== '' && str_contains($desc, $milType))) {
