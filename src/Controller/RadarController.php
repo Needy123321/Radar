@@ -1427,6 +1427,8 @@ class RadarController extends AbstractController
             return $res;
         };
 
+        $zigzag = static fn(int $v): int => ($v >> 1) ^ -($v & 1);
+
         $pos = 0;
         $end = strlen($rawBody);
         $payload = null;
@@ -1513,26 +1515,6 @@ class RadarController extends AbstractController
         $col15 = $packedCols[15] ?? [];
         $col16 = $packedCols[16] ?? [];
 
-        $decodeCoordCandidates = static function (int $raw): array {
-            if ($raw === 0) {
-                return [];
-            }
-            $zz = ($raw >> 1) ^ -($raw & 1);
-            $cands = [
-                $raw / 1000000.0,
-                $zz / 1000000.0,
-                $raw / 10000000.0,
-                $zz / 10000000.0,
-            ];
-            $out = [];
-            foreach ($cands as $v) {
-                if (is_finite($v) && abs($v) <= 180.0 && abs($v) > 0.001) {
-                    $out[] = (float)$v;
-                }
-            }
-            return $out;
-        };
-
         $parsedCount = 0;
 
         for ($i = 0; $i < $count; $i++) {
@@ -1541,59 +1523,40 @@ class RadarController extends AbstractController
                 continue;
             }
 
-            $v10 = (int)($col10[$i] ?? 0);
-            $v11 = (int)($col11[$i] ?? 0);
-            if ($v10 === 0 && $v11 === 0) {
+            if (!isset($col10[$i], $col11[$i])) {
                 continue;
             }
 
-            $lat = null;
-            $lon = null;
+            // Само чисто ZigZag декодиране (без brute-force на raw и без размяна на lat/lon)
+            $lat = $zigzag((int)$col10[$i]) / 1000000.0;
+            $lon = $zigzag((int)$col11[$i]) / 1000000.0;
 
-            foreach ($decodeCoordCandidates($v10) as $candLat) {
-                foreach ($decodeCoordCandidates($v11) as $candLon) {
-                    if (abs($candLat) <= 90.0 && abs($this->sub($candLat, $centerLat)) <= 6.5) {
-                        $lonDiff = $this->sub($candLon, $centerLon);
-                        if ($lonDiff >= -7.5 && $lonDiff <= 16.5) {
-                            $lat = $candLat;
-                            $lon = $candLon;
-                            break 2;
-                        }
-                    }
-                }
-            }
-
-            if ($lat === null || $lon === null) {
-                foreach ($decodeCoordCandidates($v11) as $candLat) {
-                    foreach ($decodeCoordCandidates($v10) as $candLon) {
-                        if (abs($candLat) <= 90.0 && abs($this->sub($candLat, $centerLat)) <= 6.5) {
-                            $lonDiff = $this->sub($candLon, $centerLon);
-                            if ($lonDiff >= -7.5 && $lonDiff <= 16.5) {
-                                $lat = $candLat;
-                                $lon = $candLon;
-                                break 2;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if ($lat === null || $lon === null) {
+            if (!is_finite($lat) || !is_finite($lon) || abs($lat) > 90.0 || abs($lon) > 180.0) {
                 continue;
             }
 
-            $parsedCount++;
+            $lonDiff = $this->sub($lon, $centerLon);
+            if (abs($this->sub($lat, $centerLat)) > 6.5 || $lonDiff < -7.5 || $lonDiff > 16.5) {
+                continue;
+            }
 
             $rawCallsign = trim((string)($strCols[2][$i] ?? ''));
             $reg = trim((string)($strCols[3][$i] ?? ''));
             $aircraftType = trim((string)($strCols[5][$i] ?? ''));
 
-            $altRaw = (int)($col12[$i] ?? 0);
-            $altFeet = $altRaw > 0 ? ($altRaw * 1000.0) : 0.0;
+            // Височина: ZigZag в единици по 25 ft или директно във футове, с твърд таван 20 000 м
+            $altRaw = $zigzag((int)($col12[$i] ?? 0));
+            $altFeet = $altRaw > 0 ? ($altRaw <= 2000 ? $altRaw * 25.0 : (float)$altRaw) : 0.0;
             $altitudeMeters = max(0, (int)round($this->mul($altFeet, 0.3048)));
+            if ($altitudeMeters > 20000) {
+                continue;
+            }
 
-            $speedKnots = (float)($col15[$i] ?? 0);
+            $speedKnots = max(0.0, (float)($col15[$i] ?? 0));
             $speedKmh = (int)round($this->mul($speedKnots, 1.852));
+            if ($speedKmh > 1400) {
+                continue;
+            }
 
             $trackRaw = (float)($col16[$i] ?? 0);
             $track = $trackRaw > 360.0 ? fmod($trackRaw / 10.0, 360.0) : fmod($trackRaw, 360.0);
@@ -1603,6 +1566,8 @@ class RadarController extends AbstractController
             if (!$isMil && $altitudeMeters <= 0 && $speedKmh < 30) {
                 continue;
             }
+
+            $parsedCount++;
 
             $displayCallsign = $rawCallsign !== '' ? $rawCallsign : ($reg !== '' ? $reg : strtoupper($hex));
             if ($isMil && !str_contains($displayCallsign, '[ВОЕНЕН]')) {
