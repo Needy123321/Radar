@@ -869,8 +869,26 @@ class RadarController extends AbstractController
             ? "В ПРЯКА РАДИОВИДИМОСТ (Радиохоризонт за тази височина: {$radarHorizonKm} км)"
             : "На ръба/отвъд стандартния радиохоризонт ({$radarHorizonKm} км) - приема се чрез рефракция/височинен коридор";
 
-        $maneuverProfile = 'Прав курс (Стабилен)';
-        if (count($trailPts) >= 4) {
+        $distDolnaKm = round(6371.0 * acos(min(1.0, max(-1.0,
+                sin(deg2rad($planeLat)) * sin(deg2rad(43.451)) +
+                cos(deg2rad($planeLat)) * cos(deg2rad(43.451)) * cos(deg2rad($planeLon - 24.503))
+            ))), 1);
+
+        $upperType = strtoupper(str_replace(['-', ' '], '', $osintFullType . ' ' . $type));
+        $isDolnaTrainer = ($distDolnaKm <= 55.0) && (
+                $isMil ||
+                str_starts_with($hexLower, '45f4') ||
+                str_contains($upperType, 'PC9') ||
+                str_contains($upperType, 'L39') ||
+                str_contains($upperType, 'PILATUS')
+            );
+
+        $checkOrbit = $isMil || $isDolnaTrainer;
+        $maneuverProfile = $checkOrbit
+            ? 'Прав курс (Стабилен)'
+            : 'Граждански транзитен полет (проверката за пилотажни кръгове е изключена)';
+
+        if ($checkOrbit && count($trailPts) >= 4) {
             $totalTurnDeg = 0.0;
             $prevBearing = null;
             for ($i = 1, $n = count($trailPts); $i < $n; $i++) {
@@ -892,20 +910,23 @@ class RadarController extends AbstractController
                     if ($diff > 180.0) {
                         $diff = $this->sub(360.0, $diff);
                     }
-                    $totalTurnDeg += $diff;
+                    // Игнорираме скокове "напред-назад" (>145° за 1 тик от смяна на източник)
+                    if ($diff <= 145.0) {
+                        $totalTurnDeg += $diff;
+                    }
                 }
                 $prevBearing = $segBrg;
             }
             $roundedTurn = (int)round($totalTurnDeg);
+            $zoneNote = $isDolnaTrainer ? " в зоната на Долна Митрополия ({$distDolnaKm} км от LBPL)" : "";
             if ($roundedTurn >= 135) {
-                $maneuverProfile = "АКТИВНО МАНЕВРИРАНЕ / ОРБИТА (натрупан завой {$roundedTurn}° - зона за патрул, дозареждане или пилотаж)";
+                $maneuverProfile = "АКТИВНО МАНЕВРИРАНЕ / ПИЛОТАЖНИ КРЪГОВЕ{$zoneNote} (натрупан завой {$roundedTurn}°)";
             } elseif ($roundedTurn >= 45) {
-                $maneuverProfile = "Маневра за смяна на курса / Заход ({$roundedTurn}° сумарен завой)";
+                $maneuverProfile = "Маневра за смяна на курса / Заход{$zoneNote} ({$roundedTurn}° сумарен завой)";
             } else {
-                $maneuverProfile = "Праволинеен коридор (отклонение само {$roundedTurn}°)";
+                $maneuverProfile = "Праволинеен курс{$zoneNote} (отклонение {$roundedTurn}°)";
             }
         }
-
         $squawkNote = 'Стандартен транспондерен код от РВД';
         if ($squawk === '7700') {
             $squawkNote = '🚨 АВАРИЯ НА БОРДА (EMERGENCY 7700)!';
