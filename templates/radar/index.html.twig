@@ -1773,15 +1773,10 @@
         ctx.arc(myScreenPt.x, myScreenPt.y, 7, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
-
-        ctx.font = 'bold 11px Segoe UI, sans-serif';
-        ctx.fillStyle = '#00e5ff';
-        ctx.fillText(`📍 ${myBaseName}`, myScreenPt.x + 10, myScreenPt.y + 4);
         ctx.restore();
 
         const sweepRadius = Math.min(canvas.width, canvas.height) * 0.42;
         sweepAngle = (sweepAngle + 0.032) % (Math.PI * 2);
-
         ctx.save();
         ctx.translate(myScreenPt.x, myScreenPt.y);
         ctx.rotate(sweepAngle);
