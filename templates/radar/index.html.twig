@@ -2328,6 +2328,7 @@
                 }
 
                 // 2. Ако новият пакет е по-стар (зад текущата позиция по курса до 4 км) — не го връщаме назад
+                // 2. Ако новият пакет е по-стар (зад текущата позиция по курса) — не го връщаме назад
                 if (!isReplayMode && prevPlane && prevPlane.curLat !== undefined && Number(normalized.speed || 0) >= 50) {
                     const dLat = latNum - prevPlane.curLat;
                     const dLon = lonNum - prevPlane.curLon;
@@ -2335,7 +2336,11 @@
                     const forwardDot = dLat * Math.cos(rad) + dLon * Math.sin(rad) * Math.cos(latNum * Math.PI / 180);
                     const jumpKm = calcDistanceKm(prevPlane.curLat, prevPlane.curLon, latNum, lonNum);
 
-                    if (forwardDot < 0 && jumpKm < 4.0) {
+                    const typeStr = String(normalized.type || '').toUpperCase();
+                    const isAgileMil = normalized.isMilitary || /PC9|L39|PILATUS/.test(typeStr);
+                    const maxBackJumpKm = isAgileMil ? 2.0 : 12.0;
+
+                    if (forwardDot < 0 && jumpKm < maxBackJumpKm) {
                         return {
                             ...prevPlane,
                             ...normalized,
@@ -2353,7 +2358,6 @@
                         };
                     }
                 }
-
                 recordPlaneTrailPoint(normalized.id, latNum, lonNum, normalized.altitude, now);
 
                 const prevRenderLat = prevPlane && prevPlane.curLat !== undefined ? prevPlane.curLat : latNum;
